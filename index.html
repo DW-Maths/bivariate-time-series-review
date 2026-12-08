@@ -116,8 +116,8 @@ p{margin:0}
 /* tables */
 .tw-wrap{overflow-x:auto}
 .card table.tw{width:100%;table-layout:fixed}
-.card table.tw th,.card table.tw td{padding:5px 3px;min-width:0;font-size:.82rem;overflow-wrap:anywhere}
-.card table.tw th{width:36%;padding-left:6px}
+.card table.tw th,.card table.tw td{padding:5px 3px;min-width:0;font-size:.82rem;overflow-wrap:break-word;hyphens:auto}
+.card table.tw th{width:42%;padding-left:6px}
 table.tw{border-collapse:collapse;font-variant-numeric:tabular-nums}
 table.tw th,table.tw td{border:1.5px solid var(--ink);padding:6px 10px;text-align:center;min-width:48px}
 table.tw th{background:var(--paper);font-weight:600;text-align:left;font-size:.92rem}
@@ -429,7 +429,7 @@ td.pc.nd{color:var(--muted);font-style:italic;font-size:.9em}
       <form class="form" id="tForm" autocomplete="off">
         <div class="field"><label for="tcl">Class</label><input id="tcl" maxlength="20" placeholder="Year.Class (e.g. 9.1)"></div>
       </form>
-      <p class="muted">Results are kept only while this task is running and are removed when you press <strong>Clear</strong>, or automatically after 24 hours.<br>Nothing is stored online.</p>
+      <p class="muted">Results are saved in this browser only, not online. They are removed when you press <strong>Clear</strong>, or automatically 24 hours after you start.</p>
       <p class="muted" id="expiredMsg" role="status" hidden>The last class's results were removed automatically after 24 hours.</p>
       <div class="nav"><span></span><button class="btn primary" id="tStart" disabled>Start</button></div>
     </div>
@@ -536,11 +536,13 @@ const near = (a, b) => Math.abs(a - b) < 1e-6;
 const fmt = v => String(Math.round(v * 100) / 100);
 function rng(seed) { let s = seed; return () => (s = (s * 9301 + 49297) % 233280) / 233280; }
 function num(s) {
-  s = String(s || "").trim().replace(/\s+/g, "").replace(/,/g, "").replace(/[−–]/g, "-");
+  s = String(s || "").trim().toLowerCase().replace(/[−–]/g, "-");
+  s = s.replace(/^\$/, "").replace(/\s*(degrees?|°c|°|cm|drinks?|weeks?|thousands?|visitors?|%)\.?$/, "");
+  s = s.replace(/\s+/g, "").replace(/,/g, "");
   if (!/^-?\d*\.?\d+$/.test(s)) return null;
   return +s;
 }
-const numOK = (s, t, tol = 0) => { const v = num(s); return v !== null && Math.abs(v - t) <= tol + 1e-9; };
+const numOK = (s, t, tol = 0) => { const v = num(s); return v !== null && [].concat(t).some(x => Math.abs(v - x) <= tol + 1e-9); };
 
 /* =====================================================================
    TEACHER SCREEN
@@ -668,15 +670,29 @@ function onStudentData(conn, d) {
   let row = TS.rows[key];
   if (!row) row = TS.rows[key] = { name, parts: [null, null, null, null, null, null], overall: null, finished: false, joined: now, submittedAt: null };
   row.name = name;
-  (Array.isArray(d.parts) ? d.parts : []).slice(0, 6).forEach((v, i) => { if (typeof v === "number" && v >= 0 && v <= 1) row.parts[i] = v; });
-  if (typeof d.overall === "number" && d.overall >= 0 && d.overall <= 1) row.overall = d.overall;
-  if (d.finished && d.endedEarly) row.endedEarly = true;
-  if (d.finished) { row.finished = true; if (!row.submittedAt) row.submittedAt = typeof d.submittedAt === "number" ? d.submittedAt : now; }
+  // One attempt only: the first score for each part counts. Once a student has finished,
+  // a later attempt on the same device (e.g. after reloading the page) can't change their row.
+  const att = String(d.id || "");
+  if (!(row.finished && row.attempt && att !== row.attempt)) {
+    (Array.isArray(d.parts) ? d.parts : []).slice(0, 6).forEach((v, i) => { if (typeof v === "number" && v >= 0 && v <= 1 && row.parts[i] === null) row.parts[i] = v; });
+    if (d.finished && !row.finished) {
+      row.finished = true; row.attempt = att;
+      if (d.endedEarly) row.endedEarly = true;
+      row.submittedAt = typeof d.submittedAt === "number" ? d.submittedAt : now;
+    }
+  }
+  if (row.finished) row.overall = rowOverall(row);
   row.updated = now;
   saveTS(); renderTable();
   try { conn.send({ type: "ack", id: d.id, seq: d.seq }); } catch (e) {}
 }
 
+// Overall = marks scored ÷ marks possible, over the parts that were checked (same as the student's own total).
+function rowOverall(row) {
+  let sc = 0, mx = 0;
+  row.parts.forEach((v, i) => { if (typeof v !== "number") return; const m = partScore(i + 1)[1]; sc += Math.round(v * m); mx += m; });
+  return mx ? Math.round(sc / mx * 10000) / 10000 : null;
+}
 // Sortable columns: 0 Name, 1-6 parts, 7 Overall, 8 Status, 9 Submitted.
 // First click ascending, next click descending, and so on. Blanks always go to the bottom.
 function sortKey(r, col) {
@@ -929,7 +945,7 @@ function plotWidget(p, host, cfg) {
     mark: () => st.pts.filter(isTarget).length + (cfg.mean && meanOK() ? 1 : 0),
     answered: () => st.pts.length === cfg.target.length && (!cfg.mean || !!st.mean),
     annotate(score) {
-      st.marked = true; clr.hidden = true; render();
+      st.marked = true; clr.hidden = true; render(); setMark(host, score, max);
       const bits = [];
       if (st.pts.some(q => !isTarget(q))) bits.push(cfg.ptFb);
       if (cfg.mean && !meanOK()) bits.push(cfg.meanFb);
@@ -969,7 +985,7 @@ function lineWidget(p, host, cfg) {
     mark: () => (throughMean() ? 1 : 0) + (goodSlope() ? 1 : 0),
     answered: () => !!b,
     annotate(s) {
-      marked = true; render();
+      marked = true; render(); setMark(host, s, 2);
       const bits = [];
       if (!throughMean()) bits.push(`Your line does not go through the mean point (${cfg.mean.join(", ")}). A line of best fit always goes through the mean point.`);
       if (!goodSlope()) bits.push(cfg.slopeFb);
@@ -1083,7 +1099,7 @@ const D1 = [[1, 1], [2, 3], [3, 4], [6, 7], [8, 10]];
   const G = [
     { data: gen(11, x => 1 + 0.85 * x, 0.45), ans: ["Positive", "Strong", "Linear"], why: "a strong positive linear correlation. The points go up and are close to a straight line." },
     { data: gen(23, x => 8.3 - 0.6 * x, 3.3), ans: ["Negative", "Weak", "Linear"], why: "a weak negative linear correlation. The points go down in a straight-line pattern, but they are spread out." },
-    { data: gen(37, () => 5, 4.4, true), ans: ["None", "None", "None"], why: "no correlation. There is no pattern, so there is no direction, strength or shape." },
+    { data: gen(2152, () => 5, 4.4, true), ans: ["None", "None", "None"], why: "no correlation. There is no pattern, so there is no direction, strength or shape." },
     { data: gen(41, x => 0.6 + 9 * Math.exp(-0.45 * x), 0.25), ans: ["Negative", "Strong", "Non-linear"], why: "a strong negative non-linear correlation. The points go down and are close to a curve." },
     { data: gen(53, x => 0.5 + 0.105 * x * x, 0.3), ans: ["Positive", "Strong", "Non-linear"], why: "a strong positive non-linear correlation. The points go up and are close to a curve." }];
   const cards = el("div", { class: "cards" }); q.appendChild(cards);
@@ -1151,7 +1167,7 @@ const D1 = [[1, 1], [2, 3], [3, 4], [6, 7], [8, 10]];
   const p = 5, panel = partPanel(p);
   panel.appendChild(el("div", { class: "key", html: "<b>Interpolation</b> is predicting <b>inside</b> the range of the data. <b>Extrapolation</b> is predicting <b>outside</b> the range of the data." }));
   const D5 = [[15, 22], [17, 33], [18, 30], [20, 42], [22, 44], [24, 50], [25, 57], [27, 58], [28, 66], [30, 68], [31, 75], [33, 77], [35, 86]];
-  panel.appendChild(el("div", { class: "ctx", html: "<p>A café recorded the temperature (°C) and the number of cold drinks it sold on 13 days. The temperatures were between <b>15 °C</b> and <b>35 °C</b>. The line of best fit is drawn on the graph.</p>" }));
+  panel.appendChild(el("div", { class: "ctx", html: "<p>A café recorded the temperature (°C) and the number of cold drinks it sold on 13 days. The temperatures were between <b>15 °C</b> and <b>35 °C</b>. The line of best fit is drawn on the graph.</p>" }));
 
   const q1 = qBlock(panel, "Use the line of best fit on the graph to make each prediction.", "Read the graph");
   let guide = null;
@@ -1167,17 +1183,17 @@ const D1 = [[1, 1], [2, 3], [3, 4], [6, 7], [8, 10]];
   const right = el("div", { class: "qlist" });
   q1.appendChild(el("div", { class: "graph-row" }, [left, right]));
   const mk = (label, html, unit) => { const i = numInput(label, "", "wide"); const w = el("div", { class: "qa" }, [el("div", { class: "qa-row" }, [el("span", { class: "qa-text", html }), i, el("span", { class: "unit", text: unit })])]); right.appendChild(w); return [i, w]; };
-  const [a1, w1] = mk("Drinks sold at 26 degrees", '<span class="ql">a)</span>How many drinks will be sold when it is <b>26 °C</b>?', "drinks");
+  const [a1, w1] = mk("Drinks sold at 26 degrees", '<span class="ql">a)</span>How many drinks will be sold when it is <b>26 °C</b>?', "drinks");
   const [a2, w2] = mk("Temperature when 40 drinks sold", '<span class="ql">b)</span>What temperature is it when <b>40 drinks</b> are sold?', "°C");
   const i1 = [numItem(p, a1, 58, 2, w1, "Go up from 26 on the x-axis to the line, then across to the y-axis. It meets the y-axis at about <b>58</b>."),
-    numItem(p, a2, 20, 1, w2, "Go across from 40 on the y-axis to the line, then down to the x-axis. It meets the x-axis at <b>20 °C</b>.")];
+    numItem(p, a2, 20, 1, w2, "Go across from 40 on the y-axis to the line, then down to the x-axis. It meets the x-axis at <b>20 °C</b>.")];
   group(p, q1, i1);
 
-  const q2 = qBlock(panel, "The data goes from 15 °C to 35 °C. Answer <b>two things</b> for each prediction.", "Tap to choose");
+  const q2 = qBlock(panel, "The data goes from 15 °C to 35 °C. Answer <b>two things</b> for each prediction.", "Tap to choose");
   q2.appendChild(el("div", { class: "key", html: "<b>Step 1:</b> Is the prediction <b>interpolation</b> or <b>extrapolation</b>?<br><b>Step 2:</b> Is the prediction <b>reliable</b> or <b>unreliable</b>?<br>Each prediction needs <b>two</b> buttons chosen: one for Step 1 and one for Step 2." }));
-  const P2 = [["a", "26 °C", "Interpolation", "26 °C is inside 15 °C to 35 °C, so it is interpolation."],
-    ["b", "42 °C", "Extrapolation", "42 °C is above 35 °C, outside the data, so it is extrapolation."],
-    ["c", "12 °C", "Extrapolation", "12 °C is below 15 °C, outside the data, so it is extrapolation."]];
+  const P2 = [["a", "26 °C", "Interpolation", "26 °C is inside 15 °C to 35 °C, so it is interpolation."],
+    ["b", "42 °C", "Extrapolation", "42 °C is above 35 °C, outside the data, so it is extrapolation."],
+    ["c", "12 °C", "Extrapolation", "12 °C is below 15 °C, outside the data, so it is extrapolation."]];
   const q9cards = el("div", { class: "cards" }); q2.appendChild(q9cards);
   const i2 = P2.flatMap(([l, temp, a, why]) => {
     const card = el("div", { class: "card q9card" }, [el("h3", { html: `${l}) Predicting the drinks sold at <b>${temp}</b>` })]);
@@ -1197,8 +1213,8 @@ const D1 = [[1, 1], [2, 3], [3, 4], [6, 7], [8, 10]];
   q2.addEventListener("click", () => setTimeout(q9upd, 0)); q9upd();
   group(p, q2, i2);
 
-  const q3 = qBlock(panel, "42 °C is off the graph, so use the equation of the line of best fit. Fill in the boxes.", "With steps");
-  q3.appendChild(el("div", { class: "ctx", html: '<p>Line of best fit: <span class="m">drinks = 3 × temperature − 20</span></p><p>Predict the number of drinks sold when it is <b>42 °C</b>.</p>' }));
+  const q3 = qBlock(panel, "42 °C is off the graph, so use the equation of the line of best fit. Fill in the boxes.", "With steps");
+  q3.appendChild(el("div", { class: "ctx", html: '<p>Line of best fit: <span class="m">drinks = 3 × temperature − 20</span></p><p>Predict the number of drinks sold when it is <b>42 °C</b>.</p>' }));
   const b1 = numInput("Temperature to substitute"), b2 = numInput("3 times the temperature"), b3 = numInput("Number of drinks");
   q3.appendChild(el("div", { class: "calc" }, [el("span", { class: "m", text: "drinks = 3 ×" }), b1, el("span", { class: "m", text: "− 20" })]));
   q3.appendChild(el("div", { class: "calc" }, [el("span", { class: "eq m", text: "=" }), b2, el("span", { class: "m", text: "− 20" })]));
@@ -1239,9 +1255,9 @@ const D1 = [[1, 1], [2, 3], [3, 4], [6, 7], [8, 10]];
   const [r1, w1] = mk("Visitors in 2021", '<span class="ql">a)</span>How many visitors were there in <b>2021</b>?', "thousand");
   const [r2, w2] = mk("Year with fewest visitors", '<span class="ql">b)</span>Which year had the <b>fewest</b> visitors?', "");
   const [r3, w3] = mk("Increase from 2021 to 2025", '<span class="ql">c)</span>By how much did visitors <b>increase</b> from 2021 to 2025?', "thousand");
-  const i1 = [numItem(p, r1, 35, 0, w1, "Go up from 2021 to the point, then across: <b>35</b> thousand."),
+  const i1 = [numItem(p, r1, [35, 35000], 0, w1, "Go up from 2021 to the point, then across: <b>35</b> thousand."),
     numItem(p, r2, 2020, 0, w2, "The lowest point on the graph is in <b>2020</b>, with 25 thousand visitors."),
-    numItem(p, r3, 30, 0, w3, "2025 had 65 thousand and 2021 had 35 thousand: 65 − 35 = <b>30</b> thousand.")];
+    numItem(p, r3, [30, 30000], 0, w3, "2025 had 65 thousand and 2021 had 35 thousand: 65 − 35 = <b>30</b> thousand.")];
   group(p, q1, i1);
 
   const q2 = qBlock(panel, "Plot the phone battery data as a time series. The first point is done for you.", "Tap to plot");
@@ -1251,7 +1267,7 @@ const D1 = [[1, 1], [2, 3], [3, 4], [6, 7], [8, 10]];
   plotWidget(p, q2, {
     chart: { xmin: 0, xmax: 5, xstep: 1, ymin: 0, ymax: 100, ystep: 5, ylabEvery: 2, xfmt: v => TIMES[v], xt: "Time", yt: "Battery (%)", aria: "Grid for plotting the battery data" },
     given: [[0, 100]], target: BAT.slice(1).map((v, i) => [i + 1, v]), snapX: 1, snapY: 5, join: true,
-    ptFb: "Some points are in the wrong place. For example, at 10 am the battery was 75%, which is halfway between the 70 and 80 lines."
+    ptFb: "Some points are in the wrong place. For example, at 10 am the battery was 75%, which is on the grid line halfway between 70 and 80."
   });
 
   const q3 = qBlock(panel, "Describe the trend of each time series.", "Tap to choose");

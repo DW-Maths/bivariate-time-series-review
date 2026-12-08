@@ -380,7 +380,7 @@ td.pc.nd{color:var(--muted);font-style:italic;font-size:.9em}
     <div class="panel">
       <div class="panel-head"><h2>Your details</h2><p class="muted">Type your name so your teacher gets your results.</p></div>
       <form class="form" id="nameForm" autocomplete="off">
-        <div class="field"><label for="fn">First name</label><input id="fn" required maxlength="40"></div>
+        <div class="field"><label for="fn">First name</label><input id="fn" required maxlength="40" aria-describedby="fnTip"><span class="muted" id="fnTip" style="font-size:.85rem">If someone in your class has the same first name, add your last initial (e.g. Sam B).</span></div>
         <div class="class-tag" id="classTag" hidden>Class: <span id="classShow"></span></div>
         <div class="field" id="classField" hidden><label for="cl">Class</label><input id="cl" maxlength="20" placeholder="Year.Class (e.g. 9.1)"></div>
       </form>
@@ -402,7 +402,7 @@ td.pc.nd{color:var(--muted);font-style:italic;font-size:.9em}
         <p class="muted" id="revSub">Here are your scores. Press Submit to send them to your teacher.</p></div>
       <div class="scores-wrap"><table class="scores" id="scoreTable"></table></div>
       <div class="save" id="saveStatus" role="status" hidden></div>
-      <div class="nav"><button class="btn" id="revBack">Back to Part 6</button><span style="display:flex;gap:12px;flex-wrap:wrap;margin-left:auto"><button class="btn primary" id="submitBtn">Submit</button></span></div>
+      <div class="nav"><button class="btn" id="revBack">Back to Part 6</button><span style="display:flex;gap:12px;flex-wrap:wrap;margin-left:auto"><button class="btn primary" id="submitBtn">Submit</button><button class="btn primary" id="againBtn" type="button" hidden>Try again</button></span></div>
     </div>
   </section>
 
@@ -662,21 +662,22 @@ function onStudentData(conn, d) {
   if (!d || d.type !== "progress" || !TS) return;
   const name = String(d.name || "").trim().replace(/\s+/g, " ").slice(0, 40);
   if (!name) return;
-  // One row per device: the same student reloading keeps their row; two students with the same
-  // first name on different devices get separate rows; a shared device used by two names gets two rows.
-  const dev = String(d.device || d.id || "").replace(/[^a-z0-9]/gi, "").slice(0, 24);
-  const key = dev + "|" + nameKey(name);
+  // One row per attempt. Students can retake as often as they like, on any device:
+  // attempts with the same first name are numbered together (Sam, Sam – attempt 2, ...).
+  const att = String(d.id || "").replace(/[^a-z0-9]/gi, "").slice(0, 24);
+  if (!att) return;
+  const key = "a:" + att;
   const now = Date.now();
   let row = TS.rows[key];
-  if (!row) row = TS.rows[key] = { name, parts: [null, null, null, null, null, null], overall: null, finished: false, joined: now, submittedAt: null };
-  row.name = name;
-  // One attempt only: the first score for each part counts. Once a student has finished,
-  // a later attempt on the same device (e.g. after reloading the page) can't change their row.
-  const att = String(d.id || "");
-  if (!(row.finished && row.attempt && att !== row.attempt)) {
-    (Array.isArray(d.parts) ? d.parts : []).slice(0, 6).forEach((v, i) => { if (typeof v === "number" && v >= 0 && v <= 1 && row.parts[i] === null) row.parts[i] = v; });
+  if (!row) row = TS.rows[key] = { name, parts: [null, null, null, null, null, null], overall: null, finished: false, joined: now, submittedAt: null, seq: 0 };
+  const sq = typeof d.seq === "number" ? d.seq : 0;
+  if (sq >= (row.seq || 0)) {   // ignore an older update that arrives late
+    row.seq = sq;
+    row.name = name;
+    if (typeof d.startedAt === "number") row.startedAt = d.startedAt;
+    (Array.isArray(d.parts) ? d.parts : []).slice(0, 6).forEach((v, i) => { if (typeof v === "number" && v >= 0 && v <= 1) row.parts[i] = v; });
     if (d.finished && !row.finished) {
-      row.finished = true; row.attempt = att;
+      row.finished = true;
       if (d.endedEarly) row.endedEarly = true;
       row.submittedAt = typeof d.submittedAt === "number" ? d.submittedAt : now;
     }
@@ -693,10 +694,18 @@ function rowOverall(row) {
   row.parts.forEach((v, i) => { if (typeof v !== "number") return; const m = partScore(i + 1)[1]; sc += Math.round(v * m); mx += m; });
   return mx ? Math.round(sc / mx * 10000) / 10000 : null;
 }
+// Attempt number for each row: attempts with the same first name, in the order they were started.
+function attemptNums() {
+  const by = {}, n = new Map();
+  Object.values(TS.rows).forEach(r => (by[nameKey(r.name)] = by[nameKey(r.name)] || []).push(r));
+  Object.values(by).forEach(list => list.sort((a, b) => (a.startedAt || a.joined) - (b.startedAt || b.joined) || a.joined - b.joined).forEach((r, i) => n.set(r, i + 1)));
+  return n;
+}
+const rowLabel = (r, n) => n.get(r) > 1 ? r.name + " – attempt " + n.get(r) : r.name;
 // Sortable columns: 0 Name, 1-6 parts, 7 Overall, 8 Status, 9 Submitted.
 // First click ascending, next click descending, and so on. Blanks always go to the bottom.
-function sortKey(r, col) {
-  if (col === 0) return r.name.toLowerCase();
+function sortKey(r, col, n) {
+  if (col === 0) return nameKey(r.name) + "\u0000" + String(n.get(r)).padStart(4, "0");
   if (col >= 1 && col <= 6) return pctNum(r.parts[col - 1]);
   if (col === 7) return pctNum(r.overall);
   if (col === 8) return r.finished ? (r.endedEarly ? 1 : 2) : 0;
@@ -707,8 +716,8 @@ function sortedRows() {
   const rows = Object.values(TS.rows).sort((a, b) => a.joined - b.joined);
   const s = TS.sort;
   if (!s || typeof s.col !== "number") return rows;
-  const dir = s.dir === "desc" ? -1 : 1;
-  return rows.map((r, i) => ({ r, i, k: sortKey(r, s.col) })).sort((a, b) => {
+  const dir = s.dir === "desc" ? -1 : 1, n = attemptNums();
+  return rows.map((r, i) => ({ r, i, k: sortKey(r, s.col, n) })).sort((a, b) => {
     const an = a.k === null || a.k === undefined, bn = b.k === null || b.k === undefined;
     if (an || bn) return an && bn ? a.i - b.i : an ? 1 : -1;
     const c = typeof a.k === "string" ? a.k.localeCompare(b.k) : a.k - b.k;
@@ -733,14 +742,14 @@ function sortTh(label, col, cls) {
 
 function renderTable() {
   const t = $("resTable"); t.replaceChildren();
-  const rows = sortedRows();
+  const rows = sortedRows(), nums = attemptNums();
   const head = el("tr", {}, [sortTh("Name", 0)]);
   PART_NAMES.forEach((n, i) => head.appendChild(sortTh("P" + (i + 1) + " " + n, i + 1, "pc")));
   head.append(sortTh("Overall", 7, "pc"), sortTh("Status", 8), sortTh("Submitted", 9));
   t.appendChild(el("thead", {}, [head]));
   const body = el("tbody");
   rows.forEach(r => {
-    const tr = el("tr", {}, [el("td", { class: "name", text: r.name })]);
+    const tr = el("tr", {}, [el("td", { class: "name", text: rowLabel(r, nums) })]);
     const nd = r.finished && r.endedEarly; // ended early: parts never checked are "not done"
     r.parts.forEach(v => { const p = pctNum(v); tr.appendChild(el("td", { class: "pc " + (p === null && nd ? "nd" : band(p)), text: p === null ? (nd ? "not done" : "") : p + "%" })); });
     const o = pctNum(r.overall);
@@ -750,19 +759,19 @@ function renderTable() {
     body.appendChild(tr);
   });
   t.appendChild(body);
-  const fin = rows.filter(r => r.finished).length;
-  $("counts").textContent = rows.length + " joined · " + fin + " finished";
+  const fin = rows.filter(r => r.finished).length, people = new Set(rows.map(r => nameKey(r.name))).size;
+  $("counts").textContent = people + (people === 1 ? " student · " : " students · ") + rows.length + (rows.length === 1 ? " attempt · " : " attempts · ") + fin + " finished";
   $("emptyMsg").hidden = rows.length > 0;
 }
 
 $("dlBtn").addEventListener("click", () => {
-  const rows = sortedRows();
+  const rows = sortedRows(), nums = attemptNums();
   const q = v => '"' + String(v).replace(/"/g, '""') + '"';
-  const header = ["Name", "Class"].concat(PART_NAMES.map((n, i) => "Part " + (i + 1) + " " + n + " (%)"), ["Overall (%)", "Status", "Time submitted"]);
+  const header = ["Name", "Attempt", "Class"].concat(PART_NAMES.map((n, i) => "Part " + (i + 1) + " " + n + " (%)"), ["Overall (%)", "Status", "Time submitted"]);
   const lines = [header.map(q).join(",")];
   rows.forEach(r => {
     const nd = r.finished && r.endedEarly;
-    const cells = [r.name, TS.cls].concat(r.parts.map(v => { const p = pctNum(v); return p === null ? (nd ? "not done" : "") : p; }));
+    const cells = [r.name, nums.get(r), TS.cls].concat(r.parts.map(v => { const p = pctNum(v); return p === null ? (nd ? "not done" : "") : p; }));
     const o = pctNum(r.overall);
     cells.push(o === null ? (nd ? "not done" : "") : o, nd ? "Ended early" : r.finished ? "finished" : "in progress", r.submittedAt ? timeStr(r.submittedAt) : "");
     lines.push(cells.map(q).join(","));
@@ -1402,7 +1411,7 @@ function tick() {
   t.classList.toggle("over", !submitted && Date.now() - startTime > SUGGESTED_MINUTES * 60000);
 }
 window.addEventListener("beforeunload", e => {
-  if (MODE !== "student") return;
+  if (MODE !== "student" || leaving) return;
   if ((started && !submitted) || (submitted && !allSent())) { e.preventDefault(); e.returnValue = ""; }
 });
 
@@ -1426,8 +1435,9 @@ $("submitBtn").addEventListener("click", () => {
   submitted = true; endTime = Date.now(); tick();
   $("submitBtn").disabled = true; $("submitBtn").textContent = "Submitted"; $("revBack").hidden = true;
   $("revEyebrow").textContent = "Submitted"; $("revTitle").textContent = "Well done, " + $("fn").value.trim();
-  $("revSub").textContent = "Time taken: " + elapsed() + ". You can tap a part number at the top to look back at your feedback.";
+  $("revSub").textContent = "Time taken: " + elapsed() + ". You can tap a part number at the top to look back at your feedback, or press Try again to have another go.";
   $("endBtn").hidden = true; $("endConfirm").hidden = true;
+  $("againBtn").hidden = false;
   sendLive();
 });
 
@@ -1443,11 +1453,20 @@ $("endYes").addEventListener("click", () => {
   $("navHint").classList.remove("warn");
   document.querySelectorAll("#app .missing").forEach(e => e.classList.remove("missing"));
   $("endBtn").hidden = true;
-  $("submitBtn").hidden = true; $("revBack").hidden = true;
+  $("submitBtn").hidden = true; $("revBack").hidden = true; $("againBtn").hidden = false;
   $("revEyebrow").textContent = "Task ended"; $("revTitle").textContent = "Well done, " + $("fn").value.trim();
-  $("revSub").textContent = "Time taken: " + elapsed() + ". Your scores have been sent to your teacher. Parts you didn't check show as not done." + (PARTS.some((_, i) => checked[i + 1]) ? " You can tap a part number at the top to look back at your feedback." : "");
+  $("revSub").textContent = "Time taken: " + elapsed() + ". Your scores have been sent to your teacher. Parts you didn't check show as not done." + (PARTS.some((_, i) => checked[i + 1]) ? " You can tap a part number at the top to look back at your feedback." : "") + " Press Try again to have another go.";
   showScreen("review");
   sendLive();
+});
+
+/* ---------- Try again: a fresh attempt with the same name, as many times as they like ---------- */
+const AGAIN_KEY = TASK_SLUG + ":again";
+let leaving = false;
+$("againBtn").addEventListener("click", () => {
+  store.set(AGAIN_KEY, { room: ROOM, name: $("fn").value.trim(), cls: $("cl").value.trim(), at: Date.now() });
+  leaving = true;
+  location.reload();
 });
 
 /* =====================================================================
@@ -1456,7 +1475,7 @@ $("endYes").addEventListener("click", () => {
    covered by the next. Unsent results are kept in this browser and resent
    until the teacher's screen confirms them.
    ===================================================================== */
-const OUTBOX = TASK_SLUG + ":outbox:" + ROOM;
+const OUTBOX_PRE = TASK_SLUG + ":outbox:" + ROOM + ":";
 const attemptId = Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
 const DEVICE_KEY = TASK_SLUG + ":device";
 const deviceId = (() => { const d = store.get(DEVICE_KEY); if (typeof d === "string" && d) return d; const n = attemptId; store.set(DEVICE_KEY, n); return n; })();
@@ -1467,24 +1486,31 @@ function progressPayload() {
   const parts = PARTS.map((_, i) => i + 1).map(p => { if (!checked[p]) return null; const [s, m] = partScore(p); return r4(s / m); });
   let overall = null;
   if (submitted) { const [s, m] = totals(); overall = m ? r4(s / m) : null; }
-  return { type: "progress", room: ROOM, id: attemptId, device: deviceId, seq: ++seq, name: $("fn").value.trim(), cls: studentClass(), parts, overall, finished: submitted, endedEarly, submittedAt: submitted ? endTime : null, acked: false };
+  return { type: "progress", room: ROOM, id: attemptId, device: deviceId, seq: ++seq, startedAt: startTime, name: $("fn").value.trim(), cls: studentClass(), parts, overall, finished: submitted, endedEarly, submittedAt: submitted ? endTime : null, acked: false };
 }
-function allSent() { const o = store.get(OUTBOX); return !o || o.acked; }
+// Every attempt keeps its own saved copy until the teacher's screen confirms it,
+// so starting a new attempt never loses an earlier one that hasn't arrived yet.
+let outboxMem = null; // copy of this attempt in memory in case browser storage is blocked
+function pending() {
+  const list = [];
+  try { Object.keys(localStorage).forEach(k => { if (k.startsWith(OUTBOX_PRE)) { const o = store.get(k); if (o && !o.acked) list.push(o); } }); } catch (e) {}
+  if (outboxMem && !outboxMem.acked && !list.some(o => o.id === outboxMem.id)) list.push(outboxMem);
+  return list;
+}
+function allSent() { return pending().length === 0; }
 function sendLive() {
   if (MODE !== "student") return;
   const payload = progressPayload();
   payload.savedAt = Date.now();
-  store.set(OUTBOX, payload);
+  store.set(OUTBOX_PRE + attemptId, payload);
   outboxMem = payload;
   flushOutbox();
   updateSendStatus();
 }
-let outboxMem = null; // copy in memory in case browser storage is blocked
-function currentOutbox() { return store.get(OUTBOX) || outboxMem; }
 function flushOutbox() {
-  const o = currentOutbox();
-  if (!o || o.acked) return;
-  if (sConn && sConn.open) { try { sConn.send(o); unconfirmed++; } catch (e) {} }
+  const list = pending();
+  if (!list.length) return;
+  if (sConn && sConn.open) { try { list.forEach(o => sConn.send(o)); unconfirmed++; } catch (e) {} }
   else ensureConnection();
 }
 function scheduleRetry(resetPeer) {
@@ -1519,9 +1545,9 @@ function openTeacherConnection() {
   c.on("open", () => { clearTimeout(giveUp); sOpening = false; sTry = 0; unconfirmed = 0; flushOutbox(); updateSendStatus(); });
   c.on("data", d => {
     if (!d || d.type !== "ack") return;
-    const o = currentOutbox();
     unconfirmed = 0;
-    if (o && d.id === o.id && d.seq >= o.seq) { o.acked = true; store.set(OUTBOX, o); outboxMem = o; updateSendStatus(); }
+    const k = OUTBOX_PRE + d.id, o = store.get(k) || (outboxMem && outboxMem.id === d.id ? outboxMem : null);
+    if (o && d.seq >= o.seq) { o.acked = true; store.set(k, o); if (outboxMem && outboxMem.id === d.id) outboxMem = o; updateSendStatus(); }
   });
   c.on("close", () => { clearTimeout(giveUp); sOpening = false; if (sConn === c) sConn = null; if (!allSent()) scheduleRetry(false); updateSendStatus(); });
   c.on("error", () => { clearTimeout(giveUp); sOpening = false; if (sConn === c) sConn = null; scheduleRetry(false); });
@@ -1543,8 +1569,7 @@ window.addEventListener("online", () => { if (MODE === "student" && !allSent()) 
 
 function updateSendStatus() {
   if (MODE !== "student" || !started) return;
-  const o = currentOutbox();
-  const sent = !o || o.acked;
+  const sent = allSent();
   const pill = $("liveStat");
   // Full wording, plus a short form that only shows on an upright phone (screen readers always get the full wording)
   const say = (long, short, cls) => { pill.className = "live-stat" + cls; pill.replaceChildren(el("span", { class: "ls-long", text: long }), el("span", { class: "ls-short", "aria-hidden": "true", text: short })); };
@@ -1566,10 +1591,16 @@ if (MODE === "teacher") {
   document.title = "Bivariate and Time Series Data Review";
   if (LINK_CLASS) { $("classTag").hidden = false; $("classShow").textContent = LINK_CLASS; }
   else { $("classField").hidden = false; $("cl").required = true; }
-  // A result from an earlier visit that never reached the teacher is sent now.
+  // A result from an earlier visit or attempt that never reached the teacher is sent now.
   purgeExpired();
-  const leftover = store.get(OUTBOX);
-  if (leftover && !leftover.acked) { outboxMem = leftover; ensureConnection(); }
+  if (!allSent()) ensureConnection();
+  // Pressed Try again: start the new attempt straight away with the same name.
+  const again = store.get(AGAIN_KEY); store.del(AGAIN_KEY);
+  if (again && again.room === ROOM && again.name && Date.now() - again.at < 60000) {
+    $("fn").value = again.name; if (!LINK_CLASS) $("cl").value = again.cls || "";
+    $("startBtn").disabled = !nameOK();
+    if (nameOK()) $("startBtn").click();
+  }
 }
 </script>
 </body>
